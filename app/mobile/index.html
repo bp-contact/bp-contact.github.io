@@ -131,6 +131,58 @@
             <div id="ctxDelete" onclick="deleteMsg()" style="padding:10px 12px; cursor:pointer; color:var(--danger); font-size:14px; border-radius:8px; display:flex; align-items:center; gap:8px;">Supprimer</div>
         </div>
 
+<div class="popup-overlay" id="popup">
+  <div class="popup-box">
+    <p>Chargement...</p>
+    <div class="popup-spinner"></div>
+  </div>
+</div>
+
+<style>
+  .popup-overlay {
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: 100vw;
+    height: 100vh;
+    background: rgba(0, 0, 0, 0.5);
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    z-index: 9999;
+  }
+
+  .popup-box {
+    background-color: #2b2b2b; /* Gris foncé */
+    border: 1px solid #777777;   /* Fine ligne grise claire */
+    border-radius: 12px;        /* Contours ronds */
+    padding: 20px 30px;
+    color: #ffffff;
+    font-family: sans-serif;
+    text-align: center;
+  }
+
+  .popup-spinner {
+    width: 30px;
+    height: 30px;
+    margin: 15px auto 0;
+    border: 3px solid #555555;
+    border-top: 3px solid #ffffff;
+    border-radius: 50%;
+    animation: spin 1s linear infinite;
+  }
+
+  @keyframes spin {
+    100% { transform: rotate(360deg); }
+  }
+</style>
+
+<script>
+  setTimeout(() => {
+    document.getElementById('popup').style.display = 'none';
+  }, 3000);
+</script>
+
         <div id="loginOverlay" class="overlay-full">
             <div class="auth-card">
                 <h2 style="margin-bottom:16px; font-size:22px;">BlocPlay</h2>
