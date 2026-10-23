@@ -1,0 +1,14 @@
+{
+  "background_color": "#404040",
+  "dir": "auto",
+  "display": "standalone",
+  "name": "BlocPlay Contact",
+  "orientation": "any",
+  "scope": "/",
+  "short_name": "BP Contact",
+  "start_url": "/",
+  "theme_color": "#5a5a5a",
+  "id": "BP Contact",
+  "description": "Crée et développé par BlocPlay Studios. Cette application est la messagerie officielle de BlocPlay pour jouer et discuter en même temps.",
+  "lang": "fr"
+}
