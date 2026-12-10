@@ -91,6 +91,8 @@
         .card { background: var(--bg-sidebar); padding: 25px; border-radius: 15px; width: 90%; max-width: 320px; text-align: center; }
         .card input[type="email"], .card input[type="password"], .card input[type="text"] { width: 100%; padding: 12px; background: #1e1f22; border: 1px solid #444; border-radius: 8px; color: white; margin: 10px 0; outline: none; }
         .btn { width: 100%; padding: 12px; background: var(--accent); border: none; color: white; cursor: pointer; border-radius: 8px; font-weight: bold; margin-top: 10px; }
+        .btn:disabled { opacity: 0.6; cursor: not-allowed; }
+        .auth-error { color: var(--danger); font-size: 13px; margin-top: 10px; min-height: 18px; }
         .hidden { display: none !important; }
     </style>
 </head>
@@ -112,9 +114,10 @@
     <div id="loginOverlay" class="overlay">
         <div class="card">
             <h2>BlocPlay Contact</h2>
-            <input type="email" id="email" placeholder="Email">
-            <input type="password" id="pass" placeholder="Mot de passe">
+            <input type="email" id="email" placeholder="Email" autocomplete="email">
+            <input type="password" id="pass" placeholder="Mot de passe" autocomplete="current-password">
             <button class="btn" id="loginBtn">Connexion</button>
+            <div id="authError" class="auth-error"></div>
         </div>
     </div>
 
@@ -157,8 +160,10 @@
 
     <script type="module">
         import { initializeApp } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-app.js";
-        import { getDatabase, ref, set, push, onValue, get, query, orderByChild, equalTo, remove, update, limitToLast } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-database.js";
+        import { getDatabase, ref, set, push, onValue, get, query, orderByChild, equalTo, remove, update } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-database.js";
         import { getAuth, signInWithEmailAndPassword, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-auth.js";
+
+        const BP_LOGIN_API = "https://blocplay.codeberg.page/api/bp_23d18ba7bf6348";
 
         // Afficher le bouton uniquement si l'appareil est sous Android
         if (/Android/i.test(navigator.userAgent)) {
@@ -181,34 +186,146 @@
 
         let currentUser = null, myId = null, activeChatId = null;
         let selectedMsgId = null, longPressTimer = null;
-        let knownMsgs = new Set(), firstLoad = true;
+        let firstLoad = true;
+
+        function setAuthError(msg = "") {
+            document.getElementById('authError').innerText = msg;
+        }
+
+        function sanitizeId(str) {
+            return String(str).replace(/[.#$[\]/@]/g, "_");
+        }
+
+        async function initSession({ uid, email, displayName, token }) {
+            myId = uid;
+            currentUser = { uid, email, displayName, token: token || null };
+
+            if (token) {
+                sessionStorage.setItem("bp_auth_token", token);
+            }
+            sessionStorage.setItem("bp_session_user", JSON.stringify(currentUser));
+
+            const userRef = ref(db, `users/${myId}`);
+            await update(userRef, {
+                uid: myId,
+                email: email.toLowerCase(),
+                displayName: displayName || email.split('@')[0]
+            });
+
+            document.getElementById('loginOverlay').classList.add('hidden');
+            setAuthError("");
+
+            loadContacts();
+            loadRequests();
+            setTimeout(() => firstLoad = false, 3000);
+        }
+
+        async function loginWithBpApi(email, password) {
+            const response = await fetch(BP_LOGIN_API, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ email, password })
+            });
+
+            if (!response.ok) {
+                throw new Error(`Erreur API (${response.status})`);
+            }
+
+            const data = await response.json();
+            if (data.success === false || data.error) {
+                throw new Error(data.error || data.message || "Identifiants invalides");
+            }
+
+            const resolvedEmail = (data.email || email).trim().toLowerCase();
+            const resolvedUid = sanitizeId(data.uid || data.userId || data.id || resolvedEmail);
+            const resolvedName = data.displayName || data.username || data.name || resolvedEmail.split('@')[0];
+
+            return {
+                uid: resolvedUid,
+                email: resolvedEmail,
+                displayName: resolvedName,
+                token: data.token || data.accessToken || null
+            };
+        }
+
+        async function handleLogin() {
+            const email = document.getElementById('email').value.trim();
+            const pass = document.getElementById('pass').value;
+            const loginBtn = document.getElementById('loginBtn');
+
+            setAuthError("");
+            if (!email || !pass) {
+                setAuthError("Veuillez saisir votre email et votre mot de passe.");
+                return;
+            }
+
+            loginBtn.disabled = true;
+            loginBtn.innerText = "Connexion...";
+
+            try {
+                // 1. Authentification via l'API BlocPlay
+                const apiSession = await loginWithBpApi(email, pass);
+
+                // 2. Connexion Firebase Auth silencieuse si nécessaire pour les règles DB
+                if (!auth.currentUser) {
+                    try {
+                        await signInWithEmailAndPassword(auth, email, pass);
+                    } catch (_) {
+                        // Si l'utilisateur n'existe pas dans Firebase Auth, on conserve la session API
+                    }
+                }
+
+                await initSession(apiSession);
+            } catch (apiErr) {
+                // Repli éventuel sur Firebase Auth si l'API externe est indisponible
+                try {
+                    const cred = await signInWithEmailAndPassword(auth, email, pass);
+                    await initSession({
+                        uid: cred.user.uid,
+                        email: cred.user.email,
+                        displayName: cred.user.displayName || cred.user.email.split('@')[0]
+                    });
+                } catch (fbErr) {
+                    setAuthError(apiErr.message || "Échec de la connexion.");
+                }
+            } finally {
+                loginBtn.disabled = false;
+                loginBtn.innerText = "Connexion";
+            }
+        }
 
         // --- AUTH & INITIALISATION ---
         onAuthStateChanged(auth, async (user) => {
             if (user) {
-                currentUser = user; myId = user.uid;
-                const userRef = ref(db, `users/${myId}`);
-                await update(userRef, { uid: myId, email: user.email.toLowerCase(), displayName: user.displayName || user.email.split('@')[0] });
-
-                document.getElementById('loginOverlay').classList.add('hidden');
-
-                loadContacts(); loadRequests();
-                setTimeout(() => firstLoad = false, 3000);
-            } else { 
-                document.getElementById('loginOverlay').classList.remove('hidden'); 
+                await initSession({
+                    uid: user.uid,
+                    email: user.email,
+                    displayName: user.displayName || user.email.split('@')[0]
+                });
+            } else {
+                const saved = sessionStorage.getItem("bp_session_user");
+                if (saved) {
+                    try {
+                        await initSession(JSON.parse(saved));
+                        return;
+                    } catch (_) {
+                        sessionStorage.removeItem("bp_session_user");
+                    }
+                }
+                document.getElementById('loginOverlay').classList.remove('hidden');
             }
         });
 
         // --- GESTION MESSAGES ---
         function sendMessage() {
             const val = document.getElementById('userInput').value.trim();
-            if(val && activeChatId) {
+            if (val && activeChatId) {
                 push(ref(db, `chats/${activeChatId}`), { authorUid: myId, text: val, ts: Date.now() });
                 document.getElementById('userInput').value = "";
             }
         }
         document.getElementById('sendBtn').onclick = sendMessage;
-        document.getElementById('userInput').onkeydown = (e) => { if(e.key === "Enter") sendMessage(); };
+        document.getElementById('userInput').onkeydown = (e) => { if (e.key === "Enter") sendMessage(); };
 
         // --- MENU CONTEXTUEL (CLIC LONG) ---
         window.showMenu = (e, msgId, isMe) => {
@@ -226,12 +343,12 @@
         window.hideMenu = () => { document.getElementById('contextMenu').style.display = 'none'; };
 
         window.deleteMsg = () => {
-            if(confirm("Supprimer ce message ?")) remove(ref(db, `chats/${activeChatId}/${selectedMsgId}`));
+            if (confirm("Supprimer ce message ?")) remove(ref(db, `chats/${activeChatId}/${selectedMsgId}`));
         };
 
         window.editMsg = () => {
             const newText = prompt("Modifier le message :");
-            if(newText) update(ref(db, `chats/${activeChatId}/${selectedMsgId}`), { text: newText + " (modifié)" });
+            if (newText) update(ref(db, `chats/${activeChatId}/${selectedMsgId}`), { text: newText + " (modifié)" });
         };
 
         window.addReaction = (emoji) => {
@@ -265,7 +382,7 @@
 
                     wrap.appendChild(b);
 
-                    if(data.reactions) {
+                    if (data.reactions) {
                         const rDiv = document.createElement('div');
                         rDiv.className = "reactions-container";
                         const uniqueEmojis = [...new Set(Object.values(data.reactions))];
@@ -289,16 +406,20 @@
         function loadContacts() {
             onValue(ref(db, `contacts/${myId}`), (snap) => {
                 const iconList = document.getElementById('contactsIconsList');
-                iconList.innerHTML = ""; 
+                iconList.innerHTML = "";
                 snap.forEach(c => {
                     const fid = c.val().uid;
                     get(ref(db, `users/${fid}`)).then(uSnap => {
-                        if(!uSnap.exists()) return;
+                        if (!uSnap.exists()) return;
                         const name = uSnap.val().displayName;
                         const icon = document.createElement('div');
-                        icon.className = "contact-circle"; icon.id = "icon-" + fid;
+                        icon.className = "contact-circle";
+                        icon.id = "icon-" + fid;
                         icon.innerHTML = `${name[0]}<div class="notif-dot"></div>`;
-                        icon.onclick = () => { openChat(fid, name); icon.querySelector('.notif-dot').classList.remove('active'); };
+                        icon.onclick = () => {
+                            openChat(fid, name);
+                            icon.querySelector('.notif-dot').classList.remove('active');
+                        };
                         iconList.appendChild(icon);
                     });
                 });
@@ -327,19 +448,28 @@
             const email = document.getElementById('friendEmail').value.trim().toLowerCase();
             const q = query(ref(db, 'users'), orderByChild('email'), equalTo(email));
             const snap = await get(q);
-            if(snap.exists()){
+            if (snap.exists()) {
                 const tid = Object.keys(snap.val())[0];
-                if(tid === myId) return;
+                if (tid === myId) return;
                 const me = await get(ref(db, `users/${myId}`));
                 await set(ref(db, `requests/${tid}/${myId}`), { fromUid: myId, fromName: me.val().displayName, at: Date.now() });
-                alert("Envoyé !"); document.getElementById('addModal').classList.add('hidden');
-            } else alert("Introuvable");
+                alert("Envoyé !");
+                document.getElementById('addModal').classList.add('hidden');
+            } else {
+                alert("Introuvable");
+            }
         };
 
         document.getElementById('mobileMenuBtn').onclick = () => document.getElementById('sidePanels').classList.add('open');
         document.getElementById('bpMenuClose').onclick = () => document.getElementById('sidePanels').classList.remove('open');
-        document.getElementById('loginBtn').onclick = () => signInWithEmailAndPassword(auth, document.getElementById('email').value, document.getElementById('pass').value);
-        document.getElementById('logoutBtn').onclick = () => signOut(auth).then(() => location.reload());
+        document.getElementById('loginBtn').onclick = handleLogin;
+        document.getElementById('pass').onkeydown = (e) => { if (e.key === "Enter") handleLogin(); };
+        document.getElementById('logoutBtn').onclick = async () => {
+            sessionStorage.removeItem("bp_session_user");
+            sessionStorage.removeItem("bp_auth_token");
+            try { await signOut(auth); } catch (_) {}
+            location.reload();
+        };
     </script>
 </body>
 </html>
