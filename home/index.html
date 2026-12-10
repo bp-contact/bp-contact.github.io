@@ -97,6 +97,16 @@
         .auth-error { color: var(--danger); font-size: 13px; margin-top: 12px; min-height: 18px; }
         .hidden { display: none !important; }
     </style>
+    <script>
+        const BP_AUTH_URL = "https://blocplay.codeberg.page/api/bp_23d18ba7bf6348";
+
+        window.triggerBpLogin = function (e) {
+            if (e) e.preventDefault();
+            const redirectUri = encodeURIComponent(window.location.origin + window.location.pathname);
+            const sep = BP_AUTH_URL.includes("?") ? "&" : "?";
+            window.location.assign(`${BP_AUTH_URL}${sep}redirect_uri=${redirectUri}`);
+        };
+    </script>
 </head>
 <body onclick="hideMenu()">
 
@@ -117,7 +127,7 @@
         <div class="card">
             <h2>BlocPlay Contact</h2>
             <p class="auth-sub">Connecte-toi avec ton compte BlocPlay pour accéder à tes messages.</p>
-            <button class="btn btn-bp" id="bpLoginBtn">
+            <button type="button" class="btn btn-bp" id="bpLoginBtn" onclick="window.triggerBpLogin(event)">
                 <span>Se connecter avec BP</span>
             </button>
             <div id="authError" class="auth-error"></div>
@@ -128,8 +138,8 @@
         <div class="card">
             <h3>Demande de contact</h3>
             <input type="email" id="friendEmail" placeholder="email@exemple.com">
-            <button class="btn" id="sendInviteBtn">Envoyer</button>
-            <button class="btn" style="background:#4e5058;" onclick="this.closest('.overlay').classList.add('hidden')">Fermer</button>
+            <button type="button" class="btn" id="sendInviteBtn">Envoyer</button>
+            <button type="button" class="btn" style="background:#4e5058;" onclick="this.closest('.overlay').classList.add('hidden')">Fermer</button>
         </div>
     </div>
 
@@ -144,4 +154,328 @@
                 <div class="sidebar-header"><span>Demandes</span></div>
                 <div id="requestsList"></div>
                 <div style="flex:1;"></div>
-                <a id="androidApp
+                <a id="androidAppBtn" href="intent://#Intent;package=eu.blocplaystudios.bpcontact;scheme=https;S.browser_fallback_url=https%3A%2F%2Fbp-contact.github.io%2Fdownload%2FBlocPlay%2520Contact.apk;end;" style="padding:15px; color:var(--accent); text-decoration:none; font-weight:bold; display:none;">Application</a>
+                <button type="button" id="logoutBtn" style="padding:15px; background:none; border:none; color:var(--danger); cursor:pointer; font-weight:bold; text-align:left;">Déconnexion</button>
+            </aside>
+        </div>
+
+        <main class="chat-area">
+            <header class="chat-header"><button type="button" id="mobileMenuBtn">☰</button><span id="chatTitle">Sélectionnez un contact</span></header>
+            <div id="messages"></div>
+            <div class="input-box">
+                <div class="input-wrap">
+                    <input type="text" id="userInput" placeholder="Écrire un message..." disabled>
+                    <button type="button" id="sendBtn">➤</button>
+                </div>
+            </div>
+        </main>
+    </div>
+
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-app.js";
+        import { getDatabase, ref, set, push, onValue, get, query, orderByChild, equalTo, remove, update } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-database.js";
+        import { getAuth, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-auth.js";
+
+        // Afficher le bouton uniquement si l'appareil est sous Android
+        if (/Android/i.test(navigator.userAgent)) {
+            document.getElementById('androidAppBtn').style.display = 'block';
+        }
+
+        const firebaseConfig = {
+            apiKey: "AIzaSyAQHLAG_Dvnc-a8LDJ__05oRwMmEtUkn04",
+            authDomain: "blocplay-a9417.firebaseapp.com",
+            databaseURL: "https://blocplay-a9417-default-rtdb.firebaseio.com",
+            projectId: "blocplay-a9417",
+            storageBucket: "blocplay-a9417.firebasestorage.app",
+            messagingSenderId: "540161549188",
+            appId: "1:540161549188:web:ffe799fa3747cb42f333d1"
+        };
+
+        const app = initializeApp(firebaseConfig);
+        const db = getDatabase(app);
+        const auth = getAuth(app);
+
+        let currentUser = null, myId = null, activeChatId = null;
+        let selectedMsgId = null, longPressTimer = null;
+
+        function setAuthError(msg = "") {
+            document.getElementById('authError').innerText = msg;
+        }
+
+        function sanitizeId(str) {
+            return String(str).replace(/[.#$[\]/@]/g, "_");
+        }
+
+        async function activateUserSession(profile) {
+            const email = (profile.email || "").trim().toLowerCase();
+            const uid = sanitizeId(profile.uid || profile.sub || profile.id || email);
+            const displayName = profile.displayName || profile.username || profile.name || (email ? email.split('@')[0] : "Utilisateur BP");
+
+            if (!uid) {
+                throw new Error("Identifiant utilisateur manquant après connexion BP.");
+            }
+
+            myId = auth.currentUser ? auth.currentUser.uid : uid;
+            currentUser = {
+                uid: myId,
+                email,
+                displayName,
+                token: profile.token || profile.accessToken || null
+            };
+
+            sessionStorage.setItem("bp_session_user", JSON.stringify(currentUser));
+            if (currentUser.token) {
+                sessionStorage.setItem("bp_auth_token", currentUser.token);
+            }
+
+            await update(ref(db, `users/${myId}`), {
+                uid: myId,
+                email,
+                displayName
+            });
+
+            document.getElementById('loginOverlay').classList.add('hidden');
+            setAuthError("");
+
+            loadContacts();
+            loadRequests();
+        }
+
+        function extractCallbackProfile() {
+            const url = new URL(window.location.href);
+            const hashParams = new URLSearchParams(url.hash.startsWith("#") ? url.hash.slice(1) : url.hash);
+            const queryParams = url.searchParams;
+            const getParam = (key) => hashParams.get(key) || queryParams.get(key);
+
+            const error = getParam("error") || getParam("error_description");
+            if (error) return { error };
+
+            const rawPayload = getParam("user") || getParam("data");
+            if (rawPayload) {
+                try {
+                    return { profile: JSON.parse(decodeURIComponent(rawPayload)) };
+                } catch (_) {
+                    try {
+                        return { profile: JSON.parse(rawPayload) };
+                    } catch (__) {}
+                }
+            }
+
+            const token = getParam("token") || getParam("access_token");
+            const uid = getParam("uid") || getParam("sub") || getParam("user_id") || getParam("id");
+            const email = getParam("email");
+            const displayName = getParam("name") || getParam("username") || getParam("display_name");
+
+            if (token || uid || email || displayName) {
+                return { profile: { token, uid, email, displayName } };
+            }
+
+            return null;
+        }
+
+        function cleanCallbackParamsFromUrl() {
+            window.history.replaceState({}, document.title, window.location.origin + window.location.pathname);
+        }
+
+        window.addEventListener("message", async (event) => {
+            if (!event.data || typeof event.data !== "object") return;
+            const payload = event.data.user || event.data.profile || event.data;
+            if (payload && (payload.uid || payload.email || payload.token || payload.username || payload.name)) {
+                try {
+                    await activateUserSession(payload);
+                } catch (err) {
+                    setAuthError(err.message);
+                }
+            }
+        });
+
+        onAuthStateChanged(auth, async (user) => {
+            const callbackResult = extractCallbackProfile();
+            if (callbackResult) {
+                cleanCallbackParamsFromUrl();
+                if (callbackResult.error) {
+                    setAuthError(callbackResult.error);
+                    document.getElementById('loginOverlay').classList.remove('hidden');
+                    return;
+                }
+                try {
+                    await activateUserSession(callbackResult.profile);
+                    return;
+                } catch (err) {
+                    setAuthError(err.message);
+                }
+            }
+
+            if (user) {
+                await activateUserSession({
+                    uid: user.uid,
+                    email: user.email,
+                    displayName: user.displayName || (user.email ? user.email.split('@')[0] : "Utilisateur BP")
+                });
+                return;
+            }
+
+            const saved = sessionStorage.getItem("bp_session_user");
+            if (saved) {
+                try {
+                    await activateUserSession(JSON.parse(saved));
+                    return;
+                } catch (_) {
+                    sessionStorage.removeItem("bp_session_user");
+                }
+            }
+
+            document.getElementById('loginOverlay').classList.remove('hidden');
+        });
+
+        function sendMessage() {
+            const val = document.getElementById('userInput').value.trim();
+            if (val && activeChatId) {
+                push(ref(db, `chats/${activeChatId}`), { authorUid: myId, text: val, ts: Date.now() });
+                document.getElementById('userInput').value = "";
+            }
+        }
+        document.getElementById('sendBtn').onclick = sendMessage;
+        document.getElementById('userInput').onkeydown = (e) => { if (e.key === "Enter") sendMessage(); };
+
+        window.showMenu = (e, msgId, isMe) => {
+            e.preventDefault();
+            selectedMsgId = msgId;
+            const menu = document.getElementById('contextMenu');
+            menu.style.display = 'block';
+            menu.style.left = Math.min(e.pageX, window.innerWidth - 190) + 'px';
+            menu.style.top = Math.min(e.pageY, window.innerHeight - 200) + 'px';
+
+            document.getElementById('editOpt').style.display = isMe ? 'block' : 'none';
+            document.getElementById('delOpt').style.display = isMe ? 'block' : 'none';
+        };
+
+        window.hideMenu = () => { document.getElementById('contextMenu').style.display = 'none'; };
+
+        window.deleteMsg = () => {
+            if (confirm("Supprimer ce message ?")) remove(ref(db, `chats/${activeChatId}/${selectedMsgId}`));
+        };
+
+        window.editMsg = () => {
+            const newText = prompt("Modifier le message :");
+            if (newText) update(ref(db, `chats/${activeChatId}/${selectedMsgId}`), { text: newText + " (modifié)" });
+        };
+
+        window.addReaction = (emoji) => {
+            update(ref(db, `chats/${activeChatId}/${selectedMsgId}/reactions`), { [myId]: emoji });
+            hideMenu();
+        };
+
+        function openChat(friendId, friendName) {
+            const ids = [String(myId), String(friendId)].sort();
+            activeChatId = ids[0] + "_" + ids[1];
+            document.getElementById('chatTitle').innerText = friendName;
+            document.getElementById('userInput').disabled = false;
+
+            onValue(ref(db, `chats/${activeChatId}`), (snap) => {
+                const mDiv = document.getElementById('messages');
+                mDiv.innerHTML = "";
+                snap.forEach(m => {
+                    const data = m.val();
+                    const isMe = data.authorUid === myId;
+                    const wrap = document.createElement('div');
+                    wrap.className = `msg-wrapper ${isMe ? 'msg-me' : 'msg-friend'}`;
+
+                    const b = document.createElement('div');
+                    b.className = "bubble";
+                    b.innerText = data.text;
+
+                    b.oncontextmenu = (e) => showMenu(e, m.key, isMe);
+                    b.ontouchstart = (e) => { longPressTimer = setTimeout(() => showMenu(e.touches[0], m.key, isMe), 500); };
+                    b.ontouchend = () => clearTimeout(longPressTimer);
+
+                    wrap.appendChild(b);
+
+                    if (data.reactions) {
+                        const rDiv = document.createElement('div');
+                        rDiv.className = "reactions-container";
+                        const uniqueEmojis = [...new Set(Object.values(data.reactions))];
+                        uniqueEmojis.forEach(em => {
+                            const span = document.createElement('span');
+                            span.className = "reaction-pill";
+                            span.innerText = em;
+                            rDiv.appendChild(span);
+                        });
+                        wrap.appendChild(rDiv);
+                    }
+
+                    mDiv.appendChild(wrap);
+                });
+                mDiv.scrollTop = mDiv.scrollHeight;
+            });
+            document.getElementById('sidePanels').classList.remove('open');
+        }
+
+        function loadContacts() {
+            onValue(ref(db, `contacts/${myId}`), (snap) => {
+                const iconList = document.getElementById('contactsIconsList');
+                iconList.innerHTML = "";
+                snap.forEach(c => {
+                    const fid = c.val().uid;
+                    get(ref(db, `users/${fid}`)).then(uSnap => {
+                        if (!uSnap.exists()) return;
+                        const name = uSnap.val().displayName;
+                        const icon = document.createElement('div');
+                        icon.className = "contact-circle";
+                        icon.id = "icon-" + fid;
+                        icon.innerHTML = `${name[0]}<div class="notif-dot"></div>`;
+                        icon.onclick = () => {
+                            openChat(fid, name);
+                            icon.querySelector('.notif-dot').classList.remove('active');
+                        };
+                        iconList.appendChild(icon);
+                    });
+                });
+            });
+        }
+
+        function loadRequests() {
+            onValue(ref(db, `requests/${myId}`), (snap) => {
+                const list = document.getElementById('requestsList');
+                list.innerHTML = "";
+                snap.forEach(child => {
+                    const div = document.createElement('div');
+                    div.className = "request-item";
+                    div.innerHTML = `<span>${child.val().fromName}</span> <button type="button" class="accept-btn">OK</button>`;
+                    div.querySelector('button').onclick = async () => {
+                        await set(ref(db, `contacts/${myId}/${child.key}`), { uid: child.key });
+                        await set(ref(db, `contacts/${child.key}/${myId}`), { uid: myId });
+                        await remove(ref(db, `requests/${myId}/${child.key}`));
+                    };
+                    list.appendChild(div);
+                });
+            });
+        }
+
+        document.getElementById('sendInviteBtn').onclick = async () => {
+            const email = document.getElementById('friendEmail').value.trim().toLowerCase();
+            const q = query(ref(db, 'users'), orderByChild('email'), equalTo(email));
+            const snap = await get(q);
+            if (snap.exists()) {
+                const tid = Object.keys(snap.val())[0];
+                if (tid === myId) return;
+                const me = await get(ref(db, `users/${myId}`));
+                await set(ref(db, `requests/${tid}/${myId}`), { fromUid: myId, fromName: me.val().displayName, at: Date.now() });
+                alert("Envoyé !");
+                document.getElementById('addModal').classList.add('hidden');
+            } else {
+                alert("Introuvable");
+            }
+        };
+
+        document.getElementById('mobileMenuBtn').onclick = () => document.getElementById('sidePanels').classList.add('open');
+        document.getElementById('bpMenuClose').onclick = () => document.getElementById('sidePanels').classList.remove('open');
+        document.getElementById('logoutBtn').onclick = async () => {
+            sessionStorage.removeItem("bp_session_user");
+            sessionStorage.removeItem("bp_auth_token");
+            try { await signOut(auth); } catch (_) {}
+            location.reload();
+        };
+    </script>
+</body>
+</html>
